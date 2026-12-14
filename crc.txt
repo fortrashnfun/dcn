@@ -1,0 +1,57 @@
+
+import java.util.*;
+
+public class CRC {
+    public static void main(String[] args) {
+        Scanner sc = new Scanner(System.in);
+
+        System.out.print("Enter data bits: ");
+        String data = sc.next();
+
+        String divisor = "10001000000100001";
+        String temp = data + "0".repeat(16);
+
+        char[] bits = temp.toCharArray();
+
+        for (int i = 0; i < data.length(); i++) {
+            if (bits[i] == '1') {
+                for (int j = 0; j < divisor.length(); j++) {
+                    if (bits[i + j] == divisor.charAt(j))
+                        bits[i + j] = '0';
+                    else
+                        bits[i + j] = '1';
+                }
+            }
+        }
+
+        String crc = new String(bits).substring(data.length());
+
+        System.out.println("CRC bits: " + crc);
+        System.out.println("Transmitted frame: " + data + crc);
+
+        System.out.print("Enter received frame: ");
+        String received = sc.next();
+
+        bits = received.toCharArray();
+
+        for (int i = 0; i <= received.length() - divisor.length(); i++) {
+            if (bits[i] == '1') {
+                for (int j = 0; j < divisor.length(); j++) {
+                    if (bits[i + j] == divisor.charAt(j))
+                        bits[i + j] = '0';
+                    else
+                        bits[i + j] = '1';
+                }
+            }
+        }
+
+        String remainder = new String(bits).substring(received.length() - 16);
+
+        if (remainder.contains("1"))
+            System.out.println("Error detected.");
+        else
+            System.out.println("No error detected.");
+
+        sc.close();
+    }
+}
