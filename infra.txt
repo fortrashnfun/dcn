@@ -1,0 +1,165 @@
+#include "ns3/command-line.h"
+#include "ns3/config.h"
+#include "ns3/double.h"
+#include "ns3/internet-stack-helper.h"
+#include "ns3/ipv4-address-helper.h"
+#include "ns3/log.h"
+#include "ns3/mobility-helper.h"
+#include "ns3/mobility-model.h"
+#include "ns3/string.h"
+#include "ns3/yans-wifi-channel.h"
+#include "ns3/yans-wifi-helper.h"
+#include "ns3/applications-module.h"
+#include "ns3/core-module.h"
+#include "ns3/flow-monitor-module.h"
+#include "ns3/internet-module.h"
+#include "ns3/network-module.h"
+#include "ns3/point-to-point-module.h"
+#include "ns3/traffic-control-module.h"
+
+using namespace ns3;
+
+NS_LOG_COMPONENT_DEFINE("WifiSimpleAdhoc");
+
+int
+main(int argc, char* argv[])
+{
+    std::string phyMode("DsssRate1Mbps");
+    double rss = -80;
+    bool verbose = false;
+    double simulationTime = 10;
+
+    CommandLine cmd(__FILE__);
+    cmd.AddValue("phyMode", "Wifi PHY mode", phyMode);
+    cmd.AddValue("rss", "Received signal strength", rss);
+    cmd.AddValue("verbose", "Enable Wifi logging", verbose);
+    cmd.Parse(argc, argv);
+
+    Config::SetDefault("ns3::WifiRemoteStationManager::NonUnicastMode", StringValue(phyMode));
+
+    NodeContainer c;
+    c.Create(4);
+
+    WifiHelper wifi;
+    if (verbose)
+    {
+        WifiHelper::EnableLogComponents();
+    }
+    wifi.SetStandard(WIFI_STANDARD_80211b);
+
+    YansWifiPhyHelper wifiPhy;
+    wifiPhy.Set("RxGain", DoubleValue(0));
+    wifiPhy.SetPcapDataLinkType(WifiPhyHelper::DLT_IEEE802_11_RADIO);
+
+    YansWifiChannelHelper wifiChannel;
+    wifiChannel.SetPropagationDelay("ns3::ConstantSpeedPropagationDelayModel");
+    wifiChannel.AddPropagationLoss("ns3::FixedRssLossModel", "Rss", DoubleValue(rss));
+    wifiPhy.SetChannel(wifiChannel.Create());
+
+    WifiMacHelper wifiMac;
+    wifi.SetRemoteStationManager("ns3::ConstantRateWifiManager",
+                                 "DataMode", StringValue(phyMode),
+                                 "ControlMode", StringValue(phyMode));
+    wifiMac.SetType("ns3::AdhocWifiMac");
+    NetDeviceContainer devices = wifi.Install(wifiPhy, wifiMac, c);
+
+    MobilityHelper mobility;
+    Ptr<ListPositionAllocator> positionAlloc = CreateObject<ListPositionAllocator>();
+    positionAlloc->Add(Vector(0.0, 0.0, 0.0));
+    positionAlloc->Add(Vector(5.0, 5.0, 0.0));
+    positionAlloc->Add(Vector(5.0, 0.0, 0.0));
+    positionAlloc->Add(Vector(0.0, 5.0, 0.0));
+    mobility.SetPositionAllocator(positionAlloc);
+    mobility.SetMobilityModel("ns3::ConstantPositionMobilityModel");
+    mobility.Install(c);
+
+    InternetStackHelper internet;
+    internet.Install(c);
+
+    Ipv4AddressHelper ipv4;
+    ipv4.SetBase("10.1.1.0", "255.255.255.0");
+    Ipv4InterfaceContainer i = ipv4.Assign(devices);
+
+    // Flow 1: Node 0 to Node 2
+    uint16_t port1 = 7;
+    Address localAddress1(InetSocketAddress(Ipv4Address::GetAny(), port1));
+    PacketSinkHelper sink1("ns3::TcpSocketFactory", localAddress1);
+    ApplicationContainer sinkApp1 = sink1.Install(c.Get(2));
+    sinkApp1.Start(Seconds(0.0));
+    sinkApp1.Stop(Seconds(simulationTime + 0.1));
+
+    // Flow 2: Node 1 to Node 3
+    uint16_t port2 = 8;
+    Address localAddress2(InetSocketAddress(Ipv4Address::GetAny(), port2));
+    PacketSinkHelper sink2("ns3::TcpSocketFactory", localAddress2);
+    ApplicationContainer sinkApp2 = sink2.Install(c.Get(3));
+    sinkApp2.Start(Seconds(0.0));
+    sinkApp2.Stop(Seconds(simulationTime + 0.1));
+
+    uint32_t payloadSize = 1448;
+    Config::SetDefault("ns3::TcpSocket::SegmentSize", UintegerValue(payloadSize));
+
+    OnOffHelper onoff1("ns3::TcpSocketFactory", Ipv4Address::GetAny());
+    onoff1.SetAttribute("OnTime", StringValue("ns3::ConstantRandomVariable[Constant=1]"));
+    onoff1.SetAttribute("OffTime", StringValue("ns3::ConstantRandomVariable[Constant=0]"));
+    onoff1.SetAttribute("PacketSize", UintegerValue(payloadSize));
+    onoff1.SetAttribute("DataRate", StringValue("2Mbps"));
+    onoff1.SetAttribute("Remote",
+                        AddressValue(InetSocketAddress(i.GetAddress(2), port1)));
+    ApplicationContainer app1 = onoff1.Install(c.Get(0));
+    app1.Start(Seconds(1.0));
+    app1.Stop(Seconds(simulationTime));
+
+    OnOffHelper onoff2("ns3::TcpSocketFactory", Ipv4Address::GetAny());
+    onoff2.SetAttribute("OnTime", StringValue("ns3::ConstantRandomVariable[Constant=1]"));
+    onoff2.SetAttribute("OffTime", StringValue("ns3::ConstantRandomVariable[Constant=0]"));
+    onoff2.SetAttribute("PacketSize", UintegerValue(payloadSize));
+    onoff2.SetAttribute("DataRate", StringValue("2Mbps"));
+    onoff2.SetAttribute("Remote",
+                        AddressValue(InetSocketAddress(i.GetAddress(3), port2)));
+    ApplicationContainer app2 = onoff2.Install(c.Get(1));
+    app2.Start(Seconds(1.0));
+    app2.Stop(Seconds(simulationTime));
+
+    FlowMonitorHelper flowmon;
+    Ptr<FlowMonitor> monitor = flowmon.InstallAll();
+
+    Simulator::Stop(Seconds(simulationTime + 1));
+    Simulator::Run();
+    monitor->CheckForLostPackets();
+
+    Ptr<Ipv4FlowClassifier> classifier =
+        DynamicCast<Ipv4FlowClassifier>(flowmon.GetClassifier());
+    const auto stats = monitor->GetFlowStats();
+
+    std::cout << "\n*** Flow Monitor Statistics ***\n";
+    for (const auto& flow : stats)
+    {
+        Ipv4FlowClassifier::FiveTuple t = classifier->FindFlow(flow.first);
+        if (t.destinationPort != port1 && t.destinationPort != port2)
+        {
+            continue;
+        }
+
+        double duration = (flow.second.timeLastRxPacket -
+                           flow.second.timeFirstTxPacket).GetSeconds();
+        double throughput = duration > 0
+                                ? flow.second.rxBytes * 8.0 / duration / 1e6
+                                : 0.0;
+
+        std::cout << "\nFlow " << flow.first << " (" << t.sourceAddress
+                  << " -> " << t.destinationAddress << ")\n";
+        std::cout << "  Tx Packets: " << flow.second.txPackets << '\n';
+        std::cout << "  Rx Packets: " << flow.second.rxPackets << '\n';
+        std::cout << "  Lost Packets: " << flow.second.lostPackets << '\n';
+        std::cout << "  Throughput: " << throughput << " Mbps\n";
+        std::cout << "  Delay: "
+                  << (flow.second.rxPackets > 0
+                          ? flow.second.delaySum.GetSeconds() / flow.second.rxPackets
+                          : 0.0)
+                  << " s\n";
+    }
+
+    Simulator::Destroy();
+    return 0;
+}
