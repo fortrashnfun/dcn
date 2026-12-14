@@ -1,0 +1,210 @@
+#include "ns3/applications-module.h"
+#include "ns3/core-module.h"
+#include "ns3/csma-module.h"
+#include "ns3/flow-monitor-module.h"
+#include "ns3/internet-module.h"
+#include "ns3/mobility-module.h"
+#include "ns3/network-module.h"
+#include "ns3/point-to-point-module.h"
+#include "ns3/ssid.h"
+#include "ns3/yans-wifi-helper.h"
+
+using namespace ns3;
+
+int
+main(int argc, char* argv[])
+{
+    bool verbose = true;
+    uint32_t nCsma = 3;
+    uint32_t nWifi = 3;
+    bool tracing = false;
+    double simulationTime = 10.0;
+
+    CommandLine cmd(__FILE__);
+    cmd.AddValue("nCsma", "Number of additional CSMA nodes", nCsma);
+    cmd.AddValue("nWifi", "Number of Wi-Fi station nodes", nWifi);
+    cmd.AddValue("verbose", "Enable application logging", verbose);
+    cmd.AddValue("tracing", "Enable pcap tracing", tracing);
+    cmd.Parse(argc, argv);
+
+    if (nWifi == 0 || nWifi > 18 || nCsma == 0)
+    {
+        std::cerr << "Use 1-18 Wi-Fi stations and at least 1 CSMA node."
+                  << std::endl;
+        return 1;
+    }
+
+    if (verbose)
+    {
+        LogComponentEnable("UdpEchoClientApplication", LOG_LEVEL_INFO);
+        LogComponentEnable("UdpEchoServerApplication", LOG_LEVEL_INFO);
+    }
+
+    // Point-to-point link between the Wi-Fi AP and the CSMA router.
+    NodeContainer p2pNodes;
+    p2pNodes.Create(2);
+
+    PointToPointHelper pointToPoint;
+    pointToPoint.SetDeviceAttribute("DataRate", StringValue("5Mbps"));
+    pointToPoint.SetChannelAttribute("Delay", StringValue("2ms"));
+    NetDeviceContainer p2pDevices = pointToPoint.Install(p2pNodes);
+
+    // CSMA LAN: p2pNodes.Get(1) is also part of this LAN.
+    NodeContainer csmaNodes;
+    csmaNodes.Add(p2pNodes.Get(1));
+    csmaNodes.Create(nCsma);
+
+    CsmaHelper csma;
+    csma.SetChannelAttribute("DataRate", StringValue("100Mbps"));
+    csma.SetChannelAttribute("Delay", TimeValue(NanoSeconds(6560)));
+    NetDeviceContainer csmaDevices = csma.Install(csmaNodes);
+
+    // Wi-Fi ESS: stations associate with one access point.
+    NodeContainer wifiStaNodes;
+    wifiStaNodes.Create(nWifi);
+    NodeContainer wifiApNode = p2pNodes.Get(0);
+
+    YansWifiChannelHelper channel = YansWifiChannelHelper::Default();
+    YansWifiPhyHelper phy;
+    phy.SetChannel(channel.Create());
+
+    WifiMacHelper mac;
+    Ssid ssid = Ssid("ns-3-ssid");
+    WifiHelper wifi;
+
+    mac.SetType("ns3::StaWifiMac",
+                "Ssid", SsidValue(ssid),
+                "ActiveProbing", BooleanValue(false));
+    NetDeviceContainer staDevices = wifi.Install(phy, mac, wifiStaNodes);
+
+    mac.SetType("ns3::ApWifiMac", "Ssid", SsidValue(ssid));
+    NetDeviceContainer apDevices = wifi.Install(phy, mac, wifiApNode);
+
+    MobilityHelper mobility;
+    mobility.SetPositionAllocator("ns3::GridPositionAllocator",
+                                  "MinX", DoubleValue(0.0),
+                                  "MinY", DoubleValue(0.0),
+                                  "DeltaX", DoubleValue(5.0),
+                                  "DeltaY", DoubleValue(10.0),
+                                  "GridWidth", UintegerValue(3),
+                                  "LayoutType", StringValue("RowFirst"));
+    mobility.SetMobilityModel("ns3::RandomWalk2dMobilityModel",
+                              "Bounds",
+                              RectangleValue(Rectangle(-50, 50, -50, 50)));
+    mobility.Install(wifiStaNodes);
+
+    mobility.SetMobilityModel("ns3::ConstantPositionMobilityModel");
+    mobility.Install(wifiApNode);
+
+    InternetStackHelper stack;
+    stack.Install(csmaNodes);
+    stack.Install(wifiApNode);
+    stack.Install(wifiStaNodes);
+
+    Ipv4AddressHelper address;
+
+    address.SetBase("10.1.1.0", "255.255.255.0");
+    Ipv4InterfaceContainer p2pInterfaces = address.Assign(p2pDevices);
+
+    address.SetBase("10.1.2.0", "255.255.255.0");
+    Ipv4InterfaceContainer csmaInterfaces = address.Assign(csmaDevices);
+
+    address.SetBase("10.1.3.0", "255.255.255.0");
+    address.Assign(staDevices);
+    address.Assign(apDevices);
+
+    Ipv4GlobalRoutingHelper::PopulateRoutingTables();
+
+    // UDP flow from the first Wi-Fi station to the last CSMA node.
+    const uint16_t port = 7;
+    Address localAddress(InetSocketAddress(Ipv4Address::GetAny(), port));
+    PacketSinkHelper packetSinkHelper("ns3::UdpSocketFactory", localAddress);
+    ApplicationContainer sinkApp = packetSinkHelper.Install(csmaNodes.Get(nCsma));
+    sinkApp.Start(Seconds(0.0));
+    sinkApp.Stop(Seconds(simulationTime + 0.1));
+
+    const uint32_t payloadSize = 1448;
+    OnOffHelper onoff("ns3::UdpSocketFactory", Ipv4Address::GetAny());
+    onoff.SetAttribute("OnTime",
+                       StringValue("ns3::ConstantRandomVariable[Constant=1]"));
+    onoff.SetAttribute("OffTime",
+                       StringValue("ns3::ConstantRandomVariable[Constant=0]"));
+    onoff.SetAttribute("PacketSize", UintegerValue(payloadSize));
+    onoff.SetAttribute("DataRate", StringValue("50Mbps"));
+
+    InetSocketAddress remoteAddress(csmaInterfaces.GetAddress(nCsma), port);
+    remoteAddress.SetTos(0xb8);
+    onoff.SetAttribute("Remote", AddressValue(remoteAddress));
+
+    ApplicationContainer sourceApp = onoff.Install(wifiStaNodes.Get(0));
+    sourceApp.Start(Seconds(1.0));
+    sourceApp.Stop(Seconds(simulationTime));
+
+    FlowMonitorHelper flowmon;
+    Ptr<FlowMonitor> monitor = flowmon.InstallAll();
+
+    Simulator::Stop(Seconds(simulationTime + 5.0));
+    Simulator::Run();
+
+    monitor->CheckForLostPackets();
+    Ptr<Ipv4FlowClassifier> classifier =
+        DynamicCast<Ipv4FlowClassifier>(flowmon.GetClassifier());
+    std::map<FlowId, FlowMonitor::FlowStats> stats = monitor->GetFlowStats();
+
+    std::cout << "\n*** ESS Flow Monitor Statistics ***\n";
+
+    for (const auto& flow : stats)
+    {
+        Ipv4FlowClassifier::FiveTuple tuple = classifier->FindFlow(flow.first);
+        if (tuple.destinationPort != port)
+        {
+            continue;
+        }
+
+        double offeredLoad = 0.0;
+        double throughput = 0.0;
+        double txDuration = flow.second.timeLastTxPacket.GetSeconds() -
+                            flow.second.timeFirstTxPacket.GetSeconds();
+        double rxDuration = flow.second.timeLastRxPacket.GetSeconds() -
+                            flow.second.timeFirstTxPacket.GetSeconds();
+
+        if (flow.second.txPackets > 0 && txDuration > 0.0)
+        {
+            offeredLoad = flow.second.txBytes * 8.0 / txDuration / 1000000.0;
+        }
+        if (flow.second.rxPackets > 0 && rxDuration > 0.0)
+        {
+            throughput = flow.second.rxBytes * 8.0 / rxDuration / 1000000.0;
+        }
+
+        std::cout << "Source: " << tuple.sourceAddress << '\n';
+        std::cout << "Destination: " << tuple.destinationAddress << '\n';
+        std::cout << "Tx Packets/Bytes: " << flow.second.txPackets
+                  << " / " << flow.second.txBytes << '\n';
+        std::cout << "Offered Load: " << offeredLoad << " Mbps\n";
+        std::cout << "Rx Packets/Bytes: " << flow.second.rxPackets
+                  << " / " << flow.second.rxBytes << '\n';
+        std::cout << "Throughput: " << throughput << " Mbps\n";
+        std::cout << "Lost Packets: " << flow.second.lostPackets << '\n';
+
+        uint32_t droppedByQueueDisc = 0;
+        if (flow.second.packetsDropped.size() > Ipv4FlowProbe::DROP_QUEUE_DISC)
+        {
+            droppedByQueueDisc =
+                flow.second.packetsDropped[Ipv4FlowProbe::DROP_QUEUE_DISC];
+        }
+        std::cout << "Packets Dropped by Queue Disc: "
+                  << droppedByQueueDisc << '\n';
+    }
+
+    if (tracing)
+    {
+        phy.SetPcapDataLinkType(WifiPhyHelper::DLT_IEEE802_11_RADIO);
+        pointToPoint.EnablePcapAll("ess");
+        phy.EnablePcap("ess", apDevices.Get(0));
+        csma.EnablePcap("ess", csmaDevices.Get(0), true);
+    }
+
+    Simulator::Destroy();
+    return 0;
+}
