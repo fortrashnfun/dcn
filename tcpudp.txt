@@ -1,0 +1,141 @@
+#include "ns3/applications-module.h"
+#include "ns3/core-module.h"
+#include "ns3/flow-monitor-module.h"
+#include "ns3/internet-module.h"
+#include "ns3/network-module.h"
+#include "ns3/point-to-point-module.h"
+
+using namespace ns3;
+
+int
+main(int argc, char* argv[])
+{
+    double simulationTime = 10.0;
+    uint32_t packetSize = 1448;
+
+    CommandLine cmd(__FILE__);
+    cmd.AddValue("simulationTime", "Simulation time in seconds", simulationTime);
+    cmd.Parse(argc, argv);
+
+    // Create four nodes: TCP source n0, UDP source n1,
+    // intermediate router n2, and common destination n3.
+    NodeContainer nodes;
+    nodes.Create(4);
+
+    PointToPointHelper p2p;
+    p2p.SetDeviceAttribute("DataRate", StringValue("10Mbps"));
+    p2p.SetChannelAttribute("Delay", StringValue("2ms"));
+    p2p.SetQueue("ns3::DropTailQueue", "MaxSize", StringValue("1p"));
+
+    NetDeviceContainer tcpDevices;
+    tcpDevices = p2p.Install(nodes.Get(0), nodes.Get(2));
+
+    NetDeviceContainer udpDevices;
+    udpDevices = p2p.Install(nodes.Get(1), nodes.Get(2));
+
+    NetDeviceContainer destinationDevices;
+    destinationDevices = p2p.Install(nodes.Get(2), nodes.Get(3));
+
+    InternetStackHelper internet;
+    internet.Install(nodes);
+
+    Ipv4AddressHelper address;
+
+    address.SetBase("10.1.1.0", "255.255.255.0");
+    Ipv4InterfaceContainer tcpInterfaces = address.Assign(tcpDevices);
+
+    address.SetBase("10.1.2.0", "255.255.255.0");
+    Ipv4InterfaceContainer udpInterfaces = address.Assign(udpDevices);
+
+    address.SetBase("10.1.3.0", "255.255.255.0");
+    Ipv4InterfaceContainer destinationInterfaces = address.Assign(destinationDevices);
+
+    Ipv4GlobalRoutingHelper::PopulateRoutingTables();
+
+    // TCP sink at n3.
+    const uint16_t tcpPort = 5000;
+    Address tcpLocalAddress(InetSocketAddress(Ipv4Address::GetAny(), tcpPort));
+    PacketSinkHelper tcpSink("ns3::TcpSocketFactory", tcpLocalAddress);
+    ApplicationContainer tcpSinkApp = tcpSink.Install(nodes.Get(3));
+    tcpSinkApp.Start(Seconds(0.0));
+    tcpSinkApp.Stop(Seconds(simulationTime + 1.0));
+
+    // UDP sink at n3.
+    const uint16_t udpPort = 5001;
+    Address udpLocalAddress(InetSocketAddress(Ipv4Address::GetAny(), udpPort));
+    PacketSinkHelper udpSink("ns3::UdpSocketFactory", udpLocalAddress);
+    ApplicationContainer udpSinkApp = udpSink.Install(nodes.Get(3));
+    udpSinkApp.Start(Seconds(0.0));
+    udpSinkApp.Stop(Seconds(simulationTime + 1.0));
+
+    Config::SetDefault("ns3::TcpSocket::SegmentSize", UintegerValue(packetSize));
+
+    // TCP traffic: n0 -> n2 -> n3.
+    OnOffHelper tcpSource("ns3::TcpSocketFactory",
+                          InetSocketAddress(destinationInterfaces.GetAddress(1), tcpPort));
+    tcpSource.SetAttribute("OnTime",
+                           StringValue("ns3::ConstantRandomVariable[Constant=1]"));
+    tcpSource.SetAttribute("OffTime",
+                           StringValue("ns3::ConstantRandomVariable[Constant=0]"));
+    tcpSource.SetAttribute("PacketSize", UintegerValue(packetSize));
+    tcpSource.SetAttribute("DataRate", StringValue("5Mbps"));
+    ApplicationContainer tcpSourceApp = tcpSource.Install(nodes.Get(0));
+    tcpSourceApp.Start(Seconds(1.0));
+    tcpSourceApp.Stop(Seconds(simulationTime));
+
+    // UDP traffic: n1 -> n2 -> n3.
+    OnOffHelper udpSource("ns3::UdpSocketFactory",
+                          InetSocketAddress(destinationInterfaces.GetAddress(1), udpPort));
+    udpSource.SetAttribute("OnTime",
+                           StringValue("ns3::ConstantRandomVariable[Constant=1]"));
+    udpSource.SetAttribute("OffTime",
+                           StringValue("ns3::ConstantRandomVariable[Constant=0]"));
+    udpSource.SetAttribute("PacketSize", UintegerValue(packetSize));
+    udpSource.SetAttribute("DataRate", StringValue("5Mbps"));
+    ApplicationContainer udpSourceApp = udpSource.Install(nodes.Get(1));
+    udpSourceApp.Start(Seconds(1.0));
+    udpSourceApp.Stop(Seconds(simulationTime));
+
+    FlowMonitorHelper flowmon;
+    Ptr<FlowMonitor> monitor = flowmon.InstallAll();
+
+    Simulator::Stop(Seconds(simulationTime + 2.0));
+    Simulator::Run();
+
+    monitor->CheckForLostPackets();
+    Ptr<Ipv4FlowClassifier> classifier =
+        DynamicCast<Ipv4FlowClassifier>(flowmon.GetClassifier());
+    std::map<FlowId, FlowMonitor::FlowStats> stats = monitor->GetFlowStats();
+
+    std::cout << "\n*** TCP and UDP Flow Statistics ***\n";
+
+    for (const auto& flow : stats)
+    {
+        Ipv4FlowClassifier::FiveTuple tuple = classifier->FindFlow(flow.first);
+        if (tuple.destinationPort != tcpPort && tuple.destinationPort != udpPort)
+        {
+            continue;
+        }
+
+        double throughput = 0.0;
+        double duration = flow.second.timeLastRxPacket.GetSeconds() -
+                          flow.second.timeFirstTxPacket.GetSeconds();
+
+        if (flow.second.rxPackets > 0 && duration > 0.0)
+        {
+            throughput = flow.second.rxBytes * 8.0 / duration / 1000000.0;
+        }
+
+        std::cout << "\nProtocol: "
+                  << (tuple.destinationPort == tcpPort ? "TCP" : "UDP") << '\n';
+        std::cout << "Source: " << tuple.sourceAddress << '\n';
+        std::cout << "Destination: " << tuple.destinationAddress << '\n';
+        std::cout << "Tx Packets: " << flow.second.txPackets << '\n';
+        std::cout << "Rx Packets: " << flow.second.rxPackets << '\n';
+        std::cout << "Lost Packets: " << flow.second.lostPackets << '\n';
+        std::cout << "Throughput: " << throughput << " Mbps\n";
+    }
+
+    Simulator::Destroy();
+    return 0;
+}
