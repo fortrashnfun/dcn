@@ -1,0 +1,48 @@
+import java.io.*;
+import java.net.*;
+import java.util.*;
+
+public class Client {
+    public static void main(String[] args) throws Exception {
+        Scanner sc = new Scanner(System.in);
+
+        System.out.print("Enter server IP: ");
+        String ip = sc.nextLine();
+
+        System.out.print("Enter port number: ");
+        int port = sc.nextInt();
+        sc.nextLine();
+
+        Socket s = new Socket(ip, port);
+
+        DataInputStream dis = new DataInputStream(s.getInputStream());
+        DataOutputStream dos = new DataOutputStream(s.getOutputStream());
+
+        System.out.print("Enter filename: ");
+        String filename = sc.nextLine();
+
+        dos.writeUTF(filename);
+        dos.flush();
+
+        String status = dis.readUTF();
+
+        if (status.equals("FOUND")) {
+            System.out.println("File contents:");
+
+            int ch;
+            while (true) {
+                try {
+                    ch = dis.readUnsignedByte();
+                    System.out.print((char) ch);
+                } catch (EOFException e) {
+                    break;
+                }
+            }
+        } else {
+            System.out.println("File not found on server.");
+        }
+
+        s.close();
+        sc.close();
+    }
+}
